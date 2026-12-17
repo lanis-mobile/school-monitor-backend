@@ -5,7 +5,10 @@ const APP_ID = "io.github.alessioc42.sph";
 const CACHE_TTL_MS = 1000 * 60 * 10;
 const RETRY_TTL_MS = 1000 * 60;
 const RELEASE_NOTES_TTL_MS = 1000 * 60 * 60 * 6;
+const RELEASE_NOTES_NOT_FOUND_TTL_MS = 1000 * 60 * 10;
 const MAX_RELEASE_NOTES_CACHE = 100;
+const MAX_RELEASE_NOTES_NOT_FOUND_CACHE = 200;
+const MAX_CONCURRENT_RELEASE_NOTES_FETCHES = 5;
 const FETCH_TIMEOUT_MS = 10_000;
 const VERSION_TAG_RE = /^[a-zA-Z0-9._+-]{1,64}$/;
 const ANDROID_PUBLISHER_SCOPE =
@@ -365,6 +368,24 @@ type PlayTrackRelease = {
   versionCodes?: string[];
 };
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms`));
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 async function fetchPlayStoreVersion(): Promise<{
   version: string;
   versionCode: number | null;
@@ -374,8 +395,11 @@ async function fetchPlayStoreVersion(): Promise<{
     return null;
   }
 
-  const client = await auth.getClient();
-  const { token } = await client.getAccessToken();
+  const { token } = await withTimeout(
+    auth.getClient().then((client) => client.getAccessToken()),
+    FETCH_TIMEOUT_MS,
+    "Google OAuth token request",
+  );
   if (!token) {
     throw new Error("Failed to obtain Google OAuth2 access token");
   }
@@ -437,13 +461,22 @@ async function fetchPlayStoreVersion(): Promise<{
       method: "DELETE",
       headers,
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    }).catch(() => {
-      // Best-effort cleanup of temporary edit
-    });
+    })
+      .then((res) => {
+        if (!res.ok) {
+          console.warn(`Failed to delete Play edit ${editId}: HTTP ${res.status}`);
+        }
+      })
+      .catch((err) => {
+        console.warn(`Failed to delete Play edit ${editId}:`, formatError(err));
+      });
   }
 }
 
 async function fetchGitHubRelease(): Promise<GitHubRelease> {
+  if (Date.now() < githubRateLimitedUntil) {
+    throw new Error("GitHub API rate limit backoff active");
+  }
   const response = await fetch(
     "https://api.github.com/repos/lanis-mobile/lanis/releases/latest",
     {
@@ -452,6 +485,7 @@ async function fetchGitHubRelease(): Promise<GitHubRelease> {
     },
   );
   if (!response.ok) {
+    recordGitHubRateLimit(response);
     throw new Error(`HTTP ${response.status} ${response.statusText}`);
   }
   return parseGitHubRelease(await response.json());
@@ -494,10 +528,44 @@ type ReleaseNotesCacheEntry = {
 };
 
 const releaseNotesCache = new Map<string, ReleaseNotesCacheEntry>();
-const inFlightReleaseNotes = new Map<
-  string,
-  Promise<ReleaseNotesResult>
->();
+const releaseNotesNotFoundCache = new Map<string, number>();
+const inFlightReleaseNotes = new Map<string, Promise<ReleaseNotesResult>>();
+let githubRateLimitedUntil = 0;
+
+function recordGitHubRateLimit(response: Response): void {
+  const isRateLimited =
+    response.status === 429 ||
+    (response.status === 403 &&
+      (response.headers.get("x-ratelimit-remaining") === "0" ||
+        response.headers.has("retry-after")));
+  if (!isRateLimited) return;
+
+  const retryAfterSec = Number.parseInt(
+    response.headers.get("retry-after") ?? "",
+    10,
+  );
+  const resetEpochSec = Number.parseInt(
+    response.headers.get("x-ratelimit-reset") ?? "",
+    10,
+  );
+  let until = Date.now() + 60_000;
+  if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+    until = Date.now() + retryAfterSec * 1000;
+  } else if (Number.isFinite(resetEpochSec) && resetEpochSec * 1000 > Date.now()) {
+    until = resetEpochSec * 1000;
+  }
+  githubRateLimitedUntil = Math.max(githubRateLimitedUntil, until);
+}
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number) {
+  if (!map.has(key) && map.size >= maxSize) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
+  }
+  map.set(key, value);
+}
 
 export type ReleaseNotesResult =
   | { status: "ok"; release: GitHubRelease; cachedAt: Date }
@@ -510,6 +578,9 @@ async function fetchGitHubReleaseByTag(
 ): Promise<GitHubRelease | null> {
   const candidates = tag.startsWith("v") ? [tag] : [tag, `v${tag}`];
   for (const candidate of candidates) {
+    if (Date.now() < githubRateLimitedUntil) {
+      throw new Error("GitHub API rate limit backoff active");
+    }
     const response = await fetch(
       `https://api.github.com/repos/lanis-mobile/lanis/releases/tags/${encodeURIComponent(candidate)}`,
       {
@@ -521,6 +592,7 @@ async function fetchGitHubReleaseByTag(
       continue;
     }
     if (!response.ok) {
+      recordGitHubRateLimit(response);
       throw new Error(`HTTP ${response.status} ${response.statusText}`);
     }
     return parseGitHubRelease(await response.json());
@@ -536,8 +608,9 @@ export async function getReleaseNotes(
     return { status: "invalid" };
   }
 
+  const now = Date.now();
   const cached = releaseNotesCache.get(normalized);
-  if (cached && Date.now() - cached.fetchedAt < RELEASE_NOTES_TTL_MS) {
+  if (cached && now - cached.fetchedAt < RELEASE_NOTES_TTL_MS) {
     return {
       status: "ok",
       release: cached.release,
@@ -545,28 +618,61 @@ export async function getReleaseNotes(
     };
   }
 
+  const notFoundAt = releaseNotesNotFoundCache.get(normalized);
+  if (
+    notFoundAt !== undefined &&
+    now - notFoundAt < RELEASE_NOTES_NOT_FOUND_TTL_MS
+  ) {
+    return { status: "not_found" };
+  }
+
   const existing = inFlightReleaseNotes.get(normalized);
   if (existing) {
     return existing;
   }
 
+  if (now < githubRateLimitedUntil) {
+    if (cached) {
+      return {
+        status: "ok",
+        release: cached.release,
+        cachedAt: new Date(cached.fetchedAt),
+      };
+    }
+    return { status: "error" };
+  }
+
+  if (inFlightReleaseNotes.size >= MAX_CONCURRENT_RELEASE_NOTES_FETCHES) {
+    if (cached) {
+      return {
+        status: "ok",
+        release: cached.release,
+        cachedAt: new Date(cached.fetchedAt),
+      };
+    }
+    return { status: "error" };
+  }
+
   const promise = (async (): Promise<ReleaseNotesResult> => {
     try {
       const release = await fetchGitHubReleaseByTag(normalized);
+      const fetchedAt = Date.now();
       if (!release) {
+        setBoundedMap(
+          releaseNotesNotFoundCache,
+          normalized,
+          fetchedAt,
+          MAX_RELEASE_NOTES_NOT_FOUND_CACHE,
+        );
         return { status: "not_found" };
       }
-      const fetchedAt = Date.now();
-      if (
-        !releaseNotesCache.has(normalized) &&
-        releaseNotesCache.size >= MAX_RELEASE_NOTES_CACHE
-      ) {
-        const oldestKey = releaseNotesCache.keys().next().value;
-        if (oldestKey !== undefined) {
-          releaseNotesCache.delete(oldestKey);
-        }
-      }
-      releaseNotesCache.set(normalized, { release, fetchedAt });
+      releaseNotesNotFoundCache.delete(normalized);
+      setBoundedMap(
+        releaseNotesCache,
+        normalized,
+        { release, fetchedAt },
+        MAX_RELEASE_NOTES_CACHE,
+      );
       return { status: "ok", release, cachedAt: new Date(fetchedAt) };
     } catch (err) {
       console.warn(

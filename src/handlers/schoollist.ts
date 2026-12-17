@@ -7,6 +7,7 @@ export type School = {
 };
 
 const SCHOOL_LIST_TTL_MS = 2 * 60 * 60 * 1000;
+const SCHOOL_LIST_RETRY_TTL_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 10_000;
 
 export const schoolList: {
@@ -16,9 +17,11 @@ export const schoolList: {
   schools: [],
 };
 
+let lastAttemptAt = 0;
 let inFlightRefresh: Promise<void> | null = null;
 
 async function refreshSchoolList(): Promise<void> {
+  lastAttemptAt = Date.now();
   try {
     const response = await fetch(
       "https://startcache.schulportal.hessen.de/exporteur.php?a=schoollist",
@@ -43,7 +46,11 @@ async function refreshSchoolList(): Promise<void> {
         }),
       ),
     );
-    schoolList.schools = converted.flat();
+    const flattened = converted.flat();
+    if (flattened.length === 0) {
+      throw new Error("School list response was empty");
+    }
+    schoolList.schools = flattened;
     schoolList.timestamp = new Date();
   } catch (err) {
     console.warn(
@@ -54,17 +61,22 @@ async function refreshSchoolList(): Promise<void> {
 }
 
 export async function getSchool(schoolID: string) {
+  const hasCache = schoolList.schools.length > 0;
   const isStale =
-    schoolList.schools.length === 0 ||
+    !hasCache ||
     !schoolList.timestamp ||
     Date.now() - schoolList.timestamp.getTime() > SCHOOL_LIST_TTL_MS;
+  const canRetry =
+    lastAttemptAt === 0 || Date.now() - lastAttemptAt > SCHOOL_LIST_RETRY_TTL_MS;
 
-  if (isStale) {
-    if (!inFlightRefresh) {
-      inFlightRefresh = refreshSchoolList().finally(() => {
-        inFlightRefresh = null;
-      });
-    }
+  if (isStale && canRetry && !inFlightRefresh) {
+    inFlightRefresh = refreshSchoolList().finally(() => {
+      inFlightRefresh = null;
+    });
+  }
+
+  // Only block on cold start; once cached, serve stale data while refreshing
+  if (!hasCache && inFlightRefresh) {
     await inFlightRefresh;
   }
 

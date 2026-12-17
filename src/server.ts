@@ -13,9 +13,9 @@ const app = new Elysia()
       provider: "swagger-ui",
       path: "/api/docs",
       specPath: "/api/docs/json",
-      swagger: {
-        url: "/api/docs/json",
-      },
+      // @elysiajs/openapi strips the leading "/" from specPath, which breaks
+      // relative resolution under nested paths like /api/docs; override at runtime.
+      swagger: { url: "/api/docs/json" } as never,
       documentation: {
         info: {
           title: "Lanis School Monitor Backend",
@@ -41,15 +41,19 @@ function shutdown(signal: NodeJS.Signals) {
   shuttingDown = true;
   console.log(`got ${signal}, exiting server...`);
   clearInterval(influxInterval);
-  void app.stop();
-  void influxWrite
-    .close()
-    .catch((err) => {
+  void (async () => {
+    try {
+      await app.stop();
+    } catch (err) {
+      console.error("Error stopping HTTP server:", err);
+    }
+    try {
+      await influxWrite.close();
+    } catch (err) {
       console.error("Error closing InfluxDB write API:", err);
-    })
-    .finally(() => {
-      process.exit(0);
-    });
+    }
+    process.exit(0);
+  })();
 }
 
 process.on("SIGINT", () => shutdown("SIGINT"));
