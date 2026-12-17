@@ -4,7 +4,8 @@ checkConfig();
 import express from "express";
 import { Request, Response } from "express";
 import api from "./api";
-import { influxInterval } from "./influx";
+import influxWrite, { influxInterval } from "./influx";
+import { getLatestVersions } from "./handlers/latestVersion";
 const app = express();
 
 app.use(express.urlencoded({ extended: true }));
@@ -17,11 +18,26 @@ app.get("*splat", (_req: Request, res: Response) => {
 
 const server = app.listen(3000, () => {
   console.log("Application started on port 3000!");
+  void getLatestVersions();
 });
 
-process.on("SIGINT", () => {
-  console.log("got SIGINT, exiting server...");
+let shuttingDown = false;
+function shutdown(signal: NodeJS.Signals) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`got ${signal}, exiting server...`);
+  clearInterval(influxInterval);
   server.close();
   server.closeAllConnections();
-  clearInterval(influxInterval);
-});
+  void influxWrite
+    .close()
+    .catch((err) => {
+      console.error("Error closing InfluxDB write API:", err);
+    })
+    .finally(() => {
+      process.exit(0);
+    });
+}
+
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));

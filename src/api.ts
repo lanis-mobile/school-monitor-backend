@@ -1,6 +1,5 @@
 import { ErrorRequestHandler, Router } from "express";
 import type { Request, Response, NextFunction } from "express";
-import { query } from "express-validator";
 import { Point } from "@influxdata/influxdb-client";
 import influxWrite from "./influx";
 import { getSchool } from "./handlers/schoollist";
@@ -18,7 +17,6 @@ const r = (
 
 api.post(
   "/log-login",
-  query(["schoolid", "versioncode", "platform"]),
   r(async (req: Request, res: Response) => {
     const schoolID = req.query.schoolid as string;
     const versionCode = req.query.versioncode as string;
@@ -29,6 +27,7 @@ api.post(
       !versionCode
     ) {
       res.status(200).json(await getLatestVersions());
+      return;
     }
     const school = await getSchool(schoolID);
     const dataPoint = new Point("clientloginmesurement");

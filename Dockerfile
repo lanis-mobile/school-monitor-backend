@@ -28,18 +28,14 @@ EXPOSE 3000
 
 # set node env to production because it will not be set as default anywhere
 ENV NODE_ENV=production
-# only if healthcheck exists
-# HEALTHCHECK --interval=10s --retries=2 CMD npx docker-healthcheck || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD node -e "fetch('http://localhost:3000/api/ping').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 # copy files from build stage
-COPY --from=builder /build/dist/ dist/
-COPY --from=builder /build/package*.json ./
-COPY --from=builder /build/node_modules/ node_modules/
+COPY --from=builder --chown=node:node /build/dist/ dist/
+COPY --from=builder --chown=node:node /build/package*.json ./
+COPY --from=builder --chown=node:node /build/node_modules/ node_modules/
 
-# [IF WANTED] change user permissions
-#RUN chown node:node -R *
-# [IF WANTED] switch to node user for more security
-#USER node
+USER node
 
 
 ENTRYPOINT ["node", "."]

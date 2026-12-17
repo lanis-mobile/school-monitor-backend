@@ -28,7 +28,6 @@
   "dependencies": {
     "@influxdata/influxdb-client": "^1.35.0",
     "express": "^5.3.0",
-    "express-validator": "^7.3.2",
-    "google-play-scraper": "^10.1.4"
+    "google-auth-library": "^11.4.1"
   }
 }
