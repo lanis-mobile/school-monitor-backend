@@ -1,5 +1,4 @@
-import { ErrorRequestHandler, Router } from "express";
-import type { Request, Response, NextFunction } from "express";
+import { Elysia, t } from "elysia";
 import { Point } from "@influxdata/influxdb-client";
 import influxWrite from "./influx";
 import { getSchool } from "./handlers/schoollist";
@@ -9,134 +8,198 @@ import {
   getReleaseNotes,
 } from "./handlers/latestVersion";
 
-const api = Router();
+const GitHubReleaseSummarySchema = t.Object({
+  latestVersion: t.String(),
+  isPreRelease: t.Boolean(),
+  createdAt: t.String(),
+  publishedAt: t.String(),
+});
 
-const r = (
-  fn: (req: Request, res: Response, next: NextFunction) => Promise<any>,
-) => {
-  return (req: Request, res: Response, next: NextFunction) => {
-    return Promise.resolve(fn(req, res, next)).catch(next);
-  };
-};
+const GitHubReleaseSchema = t.Object({
+  latestVersion: t.String(),
+  isPreRelease: t.Boolean(),
+  body: t.String(),
+  createdAt: t.String(),
+  publishedAt: t.String(),
+});
 
-api.post(
-  "/log-login",
-  r(async (req: Request, res: Response) => {
-    const schoolID = req.query.schoolid as string;
-    const versionCode = req.query.versioncode as string;
-    const versionName = req.query.versionname as string | undefined;
-    const platform = (req.query.platform as string) || "unknown";
-    if (
-      req.headers["user-agent"] !== "Lanis-Mobile" ||
-      !schoolID ||
-      !versionCode
-    ) {
-      res
-        .status(200)
-        .json(await getLoginVersionSummary(platform, versionCode, versionName));
-      return;
-    }
-    const school = await getSchool(schoolID);
-    const dataPoint = new Point("clientloginmesurement");
-    dataPoint.tag(
-      "school",
-      `${schoolID} ${school?.name ?? ""}`.trimEnd() || "unknown",
-    );
-    dataPoint.tag("school_id", schoolID || "unknown");
-    dataPoint.tag("school_bezirk_id", school?.bezirk_id || "unknown");
-    dataPoint.tag("version_code", versionCode || "unknown");
-    dataPoint.tag("platform", platform || "unknown");
-    dataPoint.stringField("school_name", school?.name || "unknown");
-    dataPoint.stringField("school_city", school?.city || "unknown");
-    dataPoint.stringField("school_bezirk", school?.bezirk || "unknown");
-
-    influxWrite.writePoint(dataPoint);
-
-    res
-      .status(201)
-      .json(await getLoginVersionSummary(platform, versionCode, versionName));
+const IzzyVersionSchema = t.Union([
+  t.String(),
+  t.Object({
+    versionName: t.String(),
+    versionCode: t.Number(),
   }),
-);
+]);
 
-api.get(
-  "/versions",
-  r(async (_req, res) => {
-    const data = await getLatestVersions();
-    return res.json(data);
-  }),
-);
+const AvailableVersionsSchema = t.Object({
+  latestIOSVersion: t.String(),
+  izzyOnDroidVersion: IzzyVersionSchema,
+  playStoreVersion: t.String(),
+  github: t.Nullable(GitHubReleaseSchema),
+  timestamp: t.Date(),
+});
 
-api.get(
-  "/release-notes",
-  r(async (req, res) => {
-    const version = req.query.version as string | undefined;
-    if (version) {
-      const result = await getReleaseNotes(version);
+const LoginVersionSummarySchema = t.Object({
+  updateAvailable: t.Nullable(t.Boolean()),
+  latestIOSVersion: t.String(),
+  izzyOnDroidVersion: IzzyVersionSchema,
+  playStoreVersion: t.String(),
+  github: t.Nullable(GitHubReleaseSummarySchema),
+  timestamp: t.Date(),
+});
+
+const ReleaseNotesResponseSchema = t.Object({
+  latestVersion: t.String(),
+  isPreRelease: t.Boolean(),
+  body: t.String(),
+  createdAt: t.String(),
+  publishedAt: t.String(),
+  timestamp: t.Date(),
+});
+
+const ErrorResponseSchema = t.Object({
+  error: t.String(),
+});
+
+export const api = new Elysia({ prefix: "/api" })
+  .post(
+    "/log-login",
+    async ({ query, headers, set }) => {
+      const schoolID = query.schoolid;
+      const versionCode = query.versioncode;
+      const versionName = query.versionname;
+      const platform = query.platform || "unknown";
+
+      if (headers["user-agent"] !== "Lanis-Mobile" || !schoolID || !versionCode) {
+        set.status = 200;
+        return getLoginVersionSummary(platform, versionCode, versionName);
+      }
+
+      const school = await getSchool(schoolID);
+      const dataPoint = new Point("clientloginmesurement");
+      dataPoint.tag(
+        "school",
+        `${schoolID} ${school?.name ?? ""}`.trimEnd() || "unknown",
+      );
+      dataPoint.tag("school_id", schoolID || "unknown");
+      dataPoint.tag("school_bezirk_id", school?.bezirk_id || "unknown");
+      dataPoint.tag("version_code", versionCode || "unknown");
+      dataPoint.tag("platform", platform || "unknown");
+      dataPoint.stringField("school_name", school?.name || "unknown");
+      dataPoint.stringField("school_city", school?.city || "unknown");
+      dataPoint.stringField("school_bezirk", school?.bezirk || "unknown");
+
+      influxWrite.writePoint(dataPoint);
+
+      set.status = 201;
+      return getLoginVersionSummary(platform, versionCode, versionName);
+    },
+    {
+      query: t.Object({
+        schoolid: t.Optional(t.String()),
+        versioncode: t.Optional(t.String()),
+        versionname: t.Optional(t.String()),
+        platform: t.Optional(t.String()),
+      }),
+      response: {
+        200: LoginVersionSummarySchema,
+        201: LoginVersionSummarySchema,
+      },
+      detail: {
+        summary: "Log a client login and check for store updates",
+        tags: ["Telemetry"],
+      },
+    },
+  )
+  .get(
+    "/versions",
+    async () => getLatestVersions(),
+    {
+      response: AvailableVersionsSchema,
+      detail: {
+        summary: "Get latest versions across all distribution channels",
+        tags: ["Versions"],
+      },
+    },
+  )
+  .get(
+    "/release-notes",
+    async ({ query, status }) => {
+      if (query.version) {
+        const result = await getReleaseNotes(query.version);
+        if (result.status === "invalid") {
+          return status(400, { error: "Invalid version format" });
+        }
+        if (result.status === "not_found") {
+          return status(404, { error: "Release notes not found" });
+        }
+        if (result.status === "error") {
+          return status(503, { error: "Release notes unavailable" });
+        }
+        return { ...result.release, timestamp: result.cachedAt };
+      }
+
+      const data = await getLatestVersions();
+      if (!data.github) {
+        return status(503, { error: "Release notes unavailable" });
+      }
+      return { ...data.github, timestamp: data.timestamp };
+    },
+    {
+      query: t.Object({
+        version: t.Optional(t.String()),
+      }),
+      response: {
+        200: ReleaseNotesResponseSchema,
+        400: ErrorResponseSchema,
+        404: ErrorResponseSchema,
+        503: ErrorResponseSchema,
+      },
+      detail: {
+        summary: "Get GitHub release notes (latest or by ?version=...)",
+        tags: ["Versions"],
+      },
+    },
+  )
+  .get(
+    "/release-notes/:version",
+    async ({ params, status }) => {
+      const result = await getReleaseNotes(params.version);
       if (result.status === "invalid") {
-        return res.status(400).json({ error: "Invalid version format" });
+        return status(400, { error: "Invalid version format" });
       }
       if (result.status === "not_found") {
-        return res.status(404).json({ error: "Release notes not found" });
+        return status(404, { error: "Release notes not found" });
       }
       if (result.status === "error") {
-        return res.status(503).json({ error: "Release notes unavailable" });
+        return status(503, { error: "Release notes unavailable" });
       }
-      return res.json({
-        ...result.release,
-        timestamp: result.cachedAt,
-      });
-    }
-
-    const data = await getLatestVersions();
-    if (!data.github) {
-      return res.status(503).json({ error: "Release notes unavailable" });
-    }
-    return res.json({
-      ...data.github,
-      timestamp: data.timestamp,
-    });
-  }),
-);
-
-api.get(
-  "/release-notes/:version",
-  r(async (req, res) => {
-    const version = req.params.version as string;
-    const result = await getReleaseNotes(version);
-    if (result.status === "invalid") {
-      return res.status(400).json({ error: "Invalid version format" });
-    }
-    if (result.status === "not_found") {
-      return res.status(404).json({ error: "Release notes not found" });
-    }
-    if (result.status === "error") {
-      return res.status(503).json({ error: "Release notes unavailable" });
-    }
-    return res.json({
-      ...result.release,
-      timestamp: result.cachedAt,
-    });
-  }),
-);
-
-api.get(
-  "/ping",
-  r(async (_req: Request, res: Response) => {
-    res.send("pong");
-  }),
-);
-
-api.use(
-  (
-    err: ErrorRequestHandler,
-    req: Request,
-    res: Response,
-    _next: NextFunction,
-  ) => {
-    console.error(err);
-    res.status(500);
-    res.end();
-  },
-);
-
-export default api;
+      return { ...result.release, timestamp: result.cachedAt };
+    },
+    {
+      params: t.Object({
+        version: t.String({ minLength: 1, maxLength: 64 }),
+      }),
+      response: {
+        200: ReleaseNotesResponseSchema,
+        400: ErrorResponseSchema,
+        404: ErrorResponseSchema,
+        503: ErrorResponseSchema,
+      },
+      detail: {
+        summary: "Get GitHub release notes for a specific version tag (cached 6h)",
+        tags: ["Versions"],
+      },
+    },
+  )
+  .get(
+    "/ping",
+    () => "pong",
+    {
+      response: t.String(),
+      detail: {
+        summary: "Health check",
+        tags: ["System"],
+      },
+    },
+  );

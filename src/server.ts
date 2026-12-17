@@ -1,25 +1,39 @@
 import { checkConfig } from "./config";
 checkConfig();
 
-import express from "express";
-import { Request, Response } from "express";
-import api from "./api";
+import { Elysia } from "elysia";
+import { openapi } from "@elysiajs/openapi";
+import { api } from "./api";
 import influxWrite, { influxInterval } from "./influx";
 import { getLatestVersions } from "./handlers/latestVersion";
-const app = express();
 
-app.use(express.urlencoded({ extended: true }));
-app.use(express.json());
-app.use("/api", api);
-
-app.get("*splat", (_req: Request, res: Response) => {
-  res.redirect("https://lanis-mobile.github.io");
-});
-
-const server = app.listen(3000, () => {
-  console.log("Application started on port 3000!");
-  void getLatestVersions();
-});
+const app = new Elysia()
+  .use(
+    openapi({
+      provider: "swagger-ui",
+      path: "/api/docs",
+      specPath: "/api/docs/json",
+      swagger: {
+        url: "/api/docs/json",
+      },
+      documentation: {
+        info: {
+          title: "Lanis School Monitor Backend",
+          version: "2.0.0",
+          description:
+            "Login telemetry, store version checks, and GitHub release notes API for Lanis-Mobile.",
+        },
+      },
+    }),
+  )
+  .use(api)
+  .get("/*", ({ redirect }) => redirect("https://lanis-mobile.github.io", 302), {
+    detail: { hide: true },
+  })
+  .listen(3000, () => {
+    console.log("Application started on port 3000!");
+    void getLatestVersions();
+  });
 
 let shuttingDown = false;
 function shutdown(signal: NodeJS.Signals) {
@@ -27,8 +41,7 @@ function shutdown(signal: NodeJS.Signals) {
   shuttingDown = true;
   console.log(`got ${signal}, exiting server...`);
   clearInterval(influxInterval);
-  server.close();
-  server.closeAllConnections();
+  void app.stop();
   void influxWrite
     .close()
     .catch((err) => {

@@ -1,11 +1,11 @@
 {
   "name": "school-monitor-backend",
-  "version": "0.0.2",
-  "main": "./dist/server.js",
+  "version": "2.0.0",
+  "main": "./src/server.ts",
   "scripts": {
-    "start": "nodemon ./src/server.ts",
-    "start:prod": "npm run build && node ./dist/server.js",
-    "build": "npx tsc"
+    "start": "bun --watch ./src/server.ts",
+    "start:prod": "bun ./src/server.ts",
+    "build": "bun build ./src/server.ts --outdir ./dist --target bun"
   },
   "keywords": [],
   "author": "Alessio Caputo",
@@ -14,20 +14,18 @@
   "devDependencies": {
     "@eslint/eslintrc": "^3.3.7",
     "@eslint/js": "^10.0.1",
-    "@types/express": "^5.0.6",
     "@types/node": "^24.19.2",
     "eslint": "^10.15.0",
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-prettier": "^5.5.7",
-    "nodemon": "^3.1.14",
     "prettier": "^3.10.1",
-    "ts-node": "^10.9.2",
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.72.2"
   },
   "dependencies": {
+    "@elysiajs/openapi": "^1.4.17",
     "@influxdata/influxdb-client": "^1.35.0",
-    "express": "^5.3.0",
+    "elysia": "^1.4.32",
     "google-auth-library": "^11.4.1"
   }
 }
