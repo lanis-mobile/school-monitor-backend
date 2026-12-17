@@ -4,10 +4,21 @@ import { config } from "../config";
 const APP_ID = "io.github.alessioc42.sph";
 const CACHE_TTL_MS = 1000 * 60 * 10;
 const RETRY_TTL_MS = 1000 * 60;
+const RELEASE_NOTES_TTL_MS = 1000 * 60 * 60 * 6;
+const MAX_RELEASE_NOTES_CACHE = 100;
 const FETCH_TIMEOUT_MS = 10_000;
+const VERSION_TAG_RE = /^[a-zA-Z0-9._+-]{1,64}$/;
 const ANDROID_PUBLISHER_SCOPE =
   "https://www.googleapis.com/auth/androidpublisher";
 const ANDROID_PUBLISHER_BASE = `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${APP_ID}`;
+
+export type GitHubRelease = {
+  latestVersion: string;
+  isPreRelease: boolean;
+  body: string;
+  createdAt: string;
+  publishedAt: string;
+};
 
 export type availableVersionsResponse = {
   latestIOSVersion: string;
@@ -18,13 +29,16 @@ export type availableVersionsResponse = {
         versionCode: number;
       };
   playStoreVersion: string;
-  github: {
-    latestVersion: string;
-    isPreRelease: boolean;
-    body: string;
-    createdAt: string;
-    publishedAt: string;
-  } | null;
+  github: GitHubRelease | null;
+  timestamp: Date;
+};
+
+export type LoginVersionSummary = {
+  updateAvailable: boolean | null;
+  latestIOSVersion: string;
+  izzyOnDroidVersion: availableVersionsResponse["izzyOnDroidVersion"];
+  playStoreVersion: string;
+  github: Omit<NonNullable<availableVersionsResponse["github"]>, "body"> | null;
   timestamp: Date;
 };
 
@@ -36,6 +50,7 @@ let lastAvailableVersion: availableVersionsResponse = {
   timestamp: new Date(),
 };
 
+let lastPlayStoreVersionCode: number | null = null;
 let lastAttemptAt = 0;
 let lastAttemptSucceeded = false;
 let inFlightRefresh: Promise<void> | null = null;
@@ -85,6 +100,125 @@ function getGoogleAuth(): GoogleAuth | null {
 
   cachedGoogleAuth = null;
   return null;
+}
+
+function compareSemver(a: string, b: string): number {
+  const clean = (v: string) =>
+    v
+      .trim()
+      .replace(/^v/i, "")
+      .split("+")[0]
+      .split("-")[0]
+      .split(".")
+      .map((n) => Number.parseInt(n, 10) || 0);
+  const pa = clean(a);
+  const pb = clean(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function parseGitHubTag(tag: string): {
+  versionName: string;
+  versionCode: number | null;
+} {
+  const stripped = tag.trim().replace(/^v/i, "");
+  const [versionName, buildStr] = stripped.split("+");
+  const parsedCode = buildStr ? Number.parseInt(buildStr, 10) : Number.NaN;
+  return {
+    versionName,
+    versionCode: Number.isFinite(parsedCode) ? parsedCode : null,
+  };
+}
+
+function isUpdateAvailable(
+  versions: availableVersionsResponse,
+  platform: string,
+  versionCode?: string,
+  versionName?: string,
+): boolean | null {
+  const clientCode = versionCode ? Number.parseInt(versionCode, 10) : Number.NaN;
+  const hasClientCode = Number.isFinite(clientCode);
+  const normalizedPlatform = platform.toLowerCase();
+
+  if (normalizedPlatform === "android") {
+    const storeCodes: number[] = [];
+    if (lastPlayStoreVersionCode !== null) {
+      storeCodes.push(lastPlayStoreVersionCode);
+    }
+    if (typeof versions.izzyOnDroidVersion === "object") {
+      if (Number.isFinite(versions.izzyOnDroidVersion.versionCode)) {
+        storeCodes.push(versions.izzyOnDroidVersion.versionCode);
+      }
+    } else if (versions.izzyOnDroidVersion !== "unknown") {
+      const izzyCode = Number.parseInt(versions.izzyOnDroidVersion, 10);
+      if (Number.isFinite(izzyCode)) {
+        storeCodes.push(izzyCode);
+      }
+    }
+
+    if (hasClientCode && storeCodes.length > 0) {
+      return Math.max(...storeCodes) > clientCode;
+    }
+    if (versionName && versions.playStoreVersion !== "unknown") {
+      return compareSemver(versions.playStoreVersion, versionName) > 0;
+    }
+    return null;
+  }
+
+  if (normalizedPlatform === "ios") {
+    if (versions.latestIOSVersion === "unknown") {
+      return null;
+    }
+    if (versionName) {
+      return compareSemver(versions.latestIOSVersion, versionName) > 0;
+    }
+    if (hasClientCode && versions.github?.latestVersion) {
+      const gh = parseGitHubTag(versions.github.latestVersion);
+      if (
+        gh.versionCode !== null &&
+        compareSemver(versions.latestIOSVersion, gh.versionName) === 0
+      ) {
+        return gh.versionCode > clientCode;
+      }
+    }
+    return null;
+  }
+
+  return null;
+}
+
+export async function getLoginVersionSummary(
+  platform: string,
+  versionCode?: string,
+  versionName?: string,
+): Promise<LoginVersionSummary> {
+  const versions = await getLatestVersions();
+  const github = versions.github
+    ? {
+        latestVersion: versions.github.latestVersion,
+        isPreRelease: versions.github.isPreRelease,
+        createdAt: versions.github.createdAt,
+        publishedAt: versions.github.publishedAt,
+      }
+    : null;
+
+  return {
+    updateAvailable: isUpdateAvailable(
+      versions,
+      platform,
+      versionCode,
+      versionName,
+    ),
+    latestIOSVersion: versions.latestIOSVersion,
+    izzyOnDroidVersion: versions.izzyOnDroidVersion,
+    playStoreVersion: versions.playStoreVersion,
+    github,
+    timestamp: versions.timestamp,
+  };
 }
 
 // Cache the latest version for 10 minutes (retry after 1 minute if all sources failed)
@@ -142,7 +276,8 @@ async function refreshLatestVersions(): Promise<void> {
 
   if (playStoreResult.status === "fulfilled") {
     if (playStoreResult.value !== null) {
-      next.playStoreVersion = playStoreResult.value;
+      next.playStoreVersion = playStoreResult.value.version;
+      lastPlayStoreVersionCode = playStoreResult.value.versionCode;
       updated = true;
     }
   } else {
@@ -230,7 +365,10 @@ type PlayTrackRelease = {
   versionCodes?: string[];
 };
 
-async function fetchPlayStoreVersion(): Promise<string | null> {
+async function fetchPlayStoreVersion(): Promise<{
+  version: string;
+  versionCode: number | null;
+} | null> {
   const auth = getGoogleAuth();
   if (!auth) {
     return null;
@@ -284,11 +422,16 @@ async function fetchPlayStoreVersion(): Promise<string | null> {
 
     const rawName = activeRelease?.name?.trim();
     const normalizedName = rawName?.match(/^\d+\s*\(([^)]+)\)$/)?.[1] ?? rawName;
+    const numericCodes = (activeRelease?.versionCodes ?? [])
+      .map((c) => Number.parseInt(c, 10))
+      .filter((c) => Number.isFinite(c));
+    const maxVersionCode =
+      numericCodes.length > 0 ? Math.max(...numericCodes) : null;
     const version = normalizedName || activeRelease?.versionCodes?.[0];
     if (!version) {
       throw new Error("No active release version found on production track");
     }
-    return version;
+    return { version, versionCode: maxVersionCode };
   } finally {
     await fetch(`${ANDROID_PUBLISHER_BASE}/edits/${encodedEditId}`, {
       method: "DELETE",
@@ -300,9 +443,21 @@ async function fetchPlayStoreVersion(): Promise<string | null> {
   }
 }
 
-async function fetchGitHubRelease(): Promise<
-  NonNullable<availableVersionsResponse["github"]>
-> {
+async function fetchGitHubRelease(): Promise<GitHubRelease> {
+  const response = await fetch(
+    "https://api.github.com/repos/lanis-mobile/lanis/releases/latest",
+    {
+      headers: getGitHubHeaders(),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status} ${response.statusText}`);
+  }
+  return parseGitHubRelease(await response.json());
+}
+
+function getGitHubHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
     "User-Agent": "school-monitor-backend",
@@ -310,17 +465,11 @@ async function fetchGitHubRelease(): Promise<
   if (config.github.token) {
     headers.Authorization = `Bearer ${config.github.token}`;
   }
-  const response = await fetch(
-    "https://api.github.com/repos/lanis-mobile/lanis/releases/latest",
-    {
-      headers,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    },
-  );
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} ${response.statusText}`);
-  }
-  const json = (await response.json()) as {
+  return headers;
+}
+
+function parseGitHubRelease(raw: unknown): GitHubRelease {
+  const json = raw as {
     tag_name?: string;
     prerelease?: boolean;
     body?: string;
@@ -337,4 +486,106 @@ async function fetchGitHubRelease(): Promise<
     isPreRelease: Boolean(json.prerelease),
     publishedAt: json.published_at ?? "",
   };
+}
+
+type ReleaseNotesCacheEntry = {
+  release: GitHubRelease;
+  fetchedAt: number;
+};
+
+const releaseNotesCache = new Map<string, ReleaseNotesCacheEntry>();
+const inFlightReleaseNotes = new Map<
+  string,
+  Promise<ReleaseNotesResult>
+>();
+
+export type ReleaseNotesResult =
+  | { status: "ok"; release: GitHubRelease; cachedAt: Date }
+  | { status: "not_found" }
+  | { status: "invalid" }
+  | { status: "error" };
+
+async function fetchGitHubReleaseByTag(
+  tag: string,
+): Promise<GitHubRelease | null> {
+  const candidates = tag.startsWith("v") ? [tag] : [tag, `v${tag}`];
+  for (const candidate of candidates) {
+    const response = await fetch(
+      `https://api.github.com/repos/lanis-mobile/lanis/releases/tags/${encodeURIComponent(candidate)}`,
+      {
+        headers: getGitHubHeaders(),
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      },
+    );
+    if (response.status === 404) {
+      continue;
+    }
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} ${response.statusText}`);
+    }
+    return parseGitHubRelease(await response.json());
+  }
+  return null;
+}
+
+export async function getReleaseNotes(
+  version: string,
+): Promise<ReleaseNotesResult> {
+  const normalized = version.trim();
+  if (!VERSION_TAG_RE.test(normalized)) {
+    return { status: "invalid" };
+  }
+
+  const cached = releaseNotesCache.get(normalized);
+  if (cached && Date.now() - cached.fetchedAt < RELEASE_NOTES_TTL_MS) {
+    return {
+      status: "ok",
+      release: cached.release,
+      cachedAt: new Date(cached.fetchedAt),
+    };
+  }
+
+  const existing = inFlightReleaseNotes.get(normalized);
+  if (existing) {
+    return existing;
+  }
+
+  const promise = (async (): Promise<ReleaseNotesResult> => {
+    try {
+      const release = await fetchGitHubReleaseByTag(normalized);
+      if (!release) {
+        return { status: "not_found" };
+      }
+      const fetchedAt = Date.now();
+      if (
+        !releaseNotesCache.has(normalized) &&
+        releaseNotesCache.size >= MAX_RELEASE_NOTES_CACHE
+      ) {
+        const oldestKey = releaseNotesCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          releaseNotesCache.delete(oldestKey);
+        }
+      }
+      releaseNotesCache.set(normalized, { release, fetchedAt });
+      return { status: "ok", release, cachedAt: new Date(fetchedAt) };
+    } catch (err) {
+      console.warn(
+        `Failed to fetch release notes for ${normalized}:`,
+        formatError(err),
+      );
+      if (cached) {
+        return {
+          status: "ok",
+          release: cached.release,
+          cachedAt: new Date(cached.fetchedAt),
+        };
+      }
+      return { status: "error" };
+    } finally {
+      inFlightReleaseNotes.delete(normalized);
+    }
+  })();
+
+  inFlightReleaseNotes.set(normalized, promise);
+  return promise;
 }
