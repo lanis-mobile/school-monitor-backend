@@ -11,9 +11,9 @@ const MAX_RELEASE_NOTES_NOT_FOUND_CACHE = 200;
 const MAX_CONCURRENT_RELEASE_NOTES_FETCHES = 5;
 const FETCH_TIMEOUT_MS = 10_000;
 const VERSION_TAG_RE = /^[a-zA-Z0-9._+-]{1,64}$/;
-const ANDROID_PUBLISHER_SCOPE =
-  "https://www.googleapis.com/auth/androidpublisher";
-const ANDROID_PUBLISHER_BASE = `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${APP_ID}`;
+const PLAY_REPORTING_SCOPE =
+  "https://www.googleapis.com/auth/playdeveloperreporting";
+const PLAY_REPORTING_URL = `https://playdeveloperreporting.googleapis.com/v1beta1/apps/${APP_ID}:fetchReleaseFilterOptions`;
 
 export type GitHubRelease = {
   latestVersion: string;
@@ -80,7 +80,7 @@ function getGoogleAuth(): GoogleAuth | null {
       );
       cachedGoogleAuth = new GoogleAuth({
         credentials,
-        scopes: [ANDROID_PUBLISHER_SCOPE],
+        scopes: [PLAY_REPORTING_SCOPE],
       });
       return cachedGoogleAuth;
     } catch (err) {
@@ -96,7 +96,7 @@ function getGoogleAuth(): GoogleAuth | null {
   if (config.googlePlay.credentialsPath) {
     cachedGoogleAuth = new GoogleAuth({
       keyFile: config.googlePlay.credentialsPath,
-      scopes: [ANDROID_PUBLISHER_SCOPE],
+      scopes: [PLAY_REPORTING_SCOPE],
     });
     return cachedGoogleAuth;
   }
@@ -362,10 +362,16 @@ async function fetchIzzyOnDroidVersion(): Promise<
   return version;
 }
 
-type PlayTrackRelease = {
+type PlayReportingRelease = {
+  displayName?: string;
   name?: string;
-  status?: string;
   versionCodes?: string[];
+};
+
+type PlayReportingTrack = {
+  displayName?: string;
+  type?: string;
+  servingReleases?: PlayReportingRelease[];
 };
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -404,73 +410,55 @@ async function fetchPlayStoreVersion(): Promise<{
     throw new Error("Failed to obtain Google OAuth2 access token");
   }
 
-  const headers = {
-    Authorization: `Bearer ${token}`,
-    "Content-Type": "application/json",
-  };
-
-  const editRes = await fetch(`${ANDROID_PUBLISHER_BASE}/edits`, {
-    method: "POST",
-    headers,
-    body: "{}",
+  const response = await fetch(PLAY_REPORTING_URL, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/json",
+    },
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
-  if (!editRes.ok) {
-    throw new Error(`Edit insert failed: HTTP ${editRes.status}`);
+  if (!response.ok) {
+    throw new Error(`Play Reporting API failed: HTTP ${response.status}`);
   }
-  const editJson = (await editRes.json()) as { id?: string };
-  const editId = editJson.id;
-  if (!editId) {
-    throw new Error("Edit insert returned no edit ID");
+  const json = (await response.json()) as {
+    tracks?: PlayReportingTrack[];
+  };
+  const tracks = json.tracks ?? [];
+  const productionTrack = tracks.find(
+    (track) =>
+      track.type?.toLowerCase() === "production" ||
+      track.displayName?.toLowerCase() === "production",
+  );
+  const servingReleases = productionTrack?.servingReleases ?? [];
+  if (servingReleases.length === 0) {
+    throw new Error("No serving releases found on production track");
   }
 
-  const encodedEditId = encodeURIComponent(editId);
-  try {
-    const trackRes = await fetch(
-      `${ANDROID_PUBLISHER_BASE}/edits/${encodedEditId}/tracks/production`,
-      {
-        headers,
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      },
-    );
-    if (!trackRes.ok) {
-      throw new Error(`Track get failed: HTTP ${trackRes.status}`);
-    }
-    const trackJson = (await trackRes.json()) as {
-      releases?: PlayTrackRelease[];
-    };
-    const releases = trackJson.releases ?? [];
-    const activeRelease =
-      releases.find((r) => r.status === "completed") ??
-      releases.find((r) => r.status === "inProgress");
-
-    const rawName = activeRelease?.name?.trim();
-    const normalizedName = rawName?.match(/^\d+\s*\(([^)]+)\)$/)?.[1] ?? rawName;
-    const numericCodes = (activeRelease?.versionCodes ?? [])
+  let bestRelease: PlayReportingRelease | undefined;
+  let maxVersionCode: number | null = null;
+  for (const release of servingReleases) {
+    const codes = (release.versionCodes ?? [])
       .map((c) => Number.parseInt(c, 10))
       .filter((c) => Number.isFinite(c));
-    const maxVersionCode =
-      numericCodes.length > 0 ? Math.max(...numericCodes) : null;
-    const version = normalizedName || activeRelease?.versionCodes?.[0];
-    if (!version) {
-      throw new Error("No active release version found on production track");
+    const releaseMax = codes.length > 0 ? Math.max(...codes) : null;
+    if (
+      bestRelease === undefined ||
+      (releaseMax !== null && (maxVersionCode === null || releaseMax > maxVersionCode))
+    ) {
+      bestRelease = release;
+      maxVersionCode = releaseMax;
     }
-    return { version, versionCode: maxVersionCode };
-  } finally {
-    await fetch(`${ANDROID_PUBLISHER_BASE}/edits/${encodedEditId}`, {
-      method: "DELETE",
-      headers,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    })
-      .then((res) => {
-        if (!res.ok) {
-          console.warn(`Failed to delete Play edit ${editId}: HTTP ${res.status}`);
-        }
-      })
-      .catch((err) => {
-        console.warn(`Failed to delete Play edit ${editId}:`, formatError(err));
-      });
   }
+
+  const rawName = (bestRelease?.displayName || bestRelease?.name)?.trim();
+  const normalizedName = rawName?.match(/^\d+\s*\(([^)]+)\)$/)?.[1] ?? rawName;
+  const version =
+    normalizedName ||
+    (maxVersionCode !== null ? String(maxVersionCode) : undefined);
+  if (!version) {
+    throw new Error("No active release version found on production track");
+  }
+  return { version, versionCode: maxVersionCode };
 }
 
 async function fetchGitHubRelease(): Promise<GitHubRelease> {
