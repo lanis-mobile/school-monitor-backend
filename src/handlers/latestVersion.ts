@@ -37,7 +37,6 @@ export type availableVersionsResponse = {
 };
 
 export type LoginVersionSummary = {
-  updateAvailable: boolean | null;
   latestIOSVersion: string;
   izzyOnDroidVersion: availableVersionsResponse["izzyOnDroidVersion"];
   playStoreVersion: string;
@@ -53,7 +52,6 @@ let lastAvailableVersion: availableVersionsResponse = {
   timestamp: new Date(),
 };
 
-let lastPlayStoreVersionCode: number | null = null;
 let lastAttemptAt = 0;
 let lastAttemptSucceeded = false;
 let inFlightRefresh: Promise<void> | null = null;
@@ -105,100 +103,7 @@ function getGoogleAuth(): GoogleAuth | null {
   return null;
 }
 
-function compareSemver(a: string, b: string): number {
-  const clean = (v: string) =>
-    v
-      .trim()
-      .replace(/^v/i, "")
-      .split("+")[0]
-      .split("-")[0]
-      .split(".")
-      .map((n) => Number.parseInt(n, 10) || 0);
-  const pa = clean(a);
-  const pb = clean(b);
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (diff !== 0) return diff;
-  }
-  return 0;
-}
-
-function parseGitHubTag(tag: string): {
-  versionName: string;
-  versionCode: number | null;
-} {
-  const stripped = tag.trim().replace(/^v/i, "");
-  const [versionName, buildStr] = stripped.split("+");
-  const parsedCode = buildStr ? Number.parseInt(buildStr, 10) : Number.NaN;
-  return {
-    versionName,
-    versionCode: Number.isFinite(parsedCode) ? parsedCode : null,
-  };
-}
-
-function isUpdateAvailable(
-  versions: availableVersionsResponse,
-  platform: string,
-  versionCode?: string,
-  versionName?: string,
-): boolean | null {
-  const clientCode = versionCode ? Number.parseInt(versionCode, 10) : Number.NaN;
-  const hasClientCode = Number.isFinite(clientCode);
-  const normalizedPlatform = platform.toLowerCase();
-
-  if (normalizedPlatform === "android") {
-    const storeCodes: number[] = [];
-    if (lastPlayStoreVersionCode !== null) {
-      storeCodes.push(lastPlayStoreVersionCode);
-    }
-    if (typeof versions.izzyOnDroidVersion === "object") {
-      if (Number.isFinite(versions.izzyOnDroidVersion.versionCode)) {
-        storeCodes.push(versions.izzyOnDroidVersion.versionCode);
-      }
-    } else if (versions.izzyOnDroidVersion !== "unknown") {
-      const izzyCode = Number.parseInt(versions.izzyOnDroidVersion, 10);
-      if (Number.isFinite(izzyCode)) {
-        storeCodes.push(izzyCode);
-      }
-    }
-
-    if (hasClientCode && storeCodes.length > 0) {
-      return Math.max(...storeCodes) > clientCode;
-    }
-    if (versionName && versions.playStoreVersion !== "unknown") {
-      return compareSemver(versions.playStoreVersion, versionName) > 0;
-    }
-    return null;
-  }
-
-  if (normalizedPlatform === "ios") {
-    if (versions.latestIOSVersion === "unknown") {
-      return null;
-    }
-    if (versionName) {
-      return compareSemver(versions.latestIOSVersion, versionName) > 0;
-    }
-    if (hasClientCode && versions.github?.latestVersion) {
-      const gh = parseGitHubTag(versions.github.latestVersion);
-      if (
-        gh.versionCode !== null &&
-        compareSemver(versions.latestIOSVersion, gh.versionName) === 0
-      ) {
-        return gh.versionCode > clientCode;
-      }
-    }
-    return null;
-  }
-
-  return null;
-}
-
-export async function getLoginVersionSummary(
-  platform: string,
-  versionCode?: string,
-  versionName?: string,
-): Promise<LoginVersionSummary> {
+export async function getLoginVersionSummary(): Promise<LoginVersionSummary> {
   const versions = await getLatestVersions();
   const github = versions.github
     ? {
@@ -210,12 +115,6 @@ export async function getLoginVersionSummary(
     : null;
 
   return {
-    updateAvailable: isUpdateAvailable(
-      versions,
-      platform,
-      versionCode,
-      versionName,
-    ),
     latestIOSVersion: versions.latestIOSVersion,
     izzyOnDroidVersion: versions.izzyOnDroidVersion,
     playStoreVersion: versions.playStoreVersion,
@@ -279,8 +178,7 @@ async function refreshLatestVersions(): Promise<void> {
 
   if (playStoreResult.status === "fulfilled") {
     if (playStoreResult.value !== null) {
-      next.playStoreVersion = playStoreResult.value.version;
-      lastPlayStoreVersionCode = playStoreResult.value.versionCode;
+      next.playStoreVersion = playStoreResult.value;
       updated = true;
     }
   } else {
@@ -319,9 +217,8 @@ function formatError(err: unknown): string {
 }
 
 async function fetchIOSVersion(): Promise<string> {
-  // Search does not work with APP_ID on iTunes for some reason
   const response = await fetch(
-    "https://itunes.apple.com/search?term=Lanis-Mobile&entity=software&country=de&limit=1",
+    "https://itunes.apple.com/lookup?id=6511247743&country=de",
     { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) },
   );
   if (!response.ok) {
@@ -392,10 +289,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
-async function fetchPlayStoreVersion(): Promise<{
-  version: string;
-  versionCode: number | null;
-} | null> {
+async function fetchPlayStoreVersion(): Promise<string | null> {
   const auth = getGoogleAuth();
   if (!auth) {
     return null;
@@ -458,7 +352,7 @@ async function fetchPlayStoreVersion(): Promise<{
   if (!version) {
     throw new Error("No active release version found on production track");
   }
-  return { version, versionCode: maxVersionCode };
+  return version;
 }
 
 async function fetchGitHubRelease(): Promise<GitHubRelease> {
