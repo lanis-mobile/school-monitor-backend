@@ -245,18 +245,23 @@ async function fetchIzzyOnDroidVersion(): Promise<
     throw new Error(`HTTP ${response.status} ${response.statusText}`);
   }
   const json = (await response.json()) as {
-    packages?: Array<{ versionName: string; versionCode: number }>;
-    suggestedVersionCode?: number;
+    packages?: Array<{ versionName?: unknown; versionCode?: unknown }>;
+    suggestedVersionCode?: number | string;
   };
-  const version =
-    json.packages?.[0] ??
-    (json.suggestedVersionCode !== undefined
-      ? String(json.suggestedVersionCode)
-      : undefined);
-  if (!version) {
-    throw new Error("No version found in IzzyOnDroid response");
+  const pkg = json.packages?.[0];
+  if (pkg && typeof pkg.versionName === "string" && pkg.versionName.length > 0) {
+    const versionCode = Number(pkg.versionCode);
+    if (Number.isFinite(versionCode)) {
+      return {
+        versionName: pkg.versionName,
+        versionCode,
+      };
+    }
   }
-  return version;
+  if (json.suggestedVersionCode !== undefined) {
+    return String(json.suggestedVersionCode);
+  }
+  throw new Error("No version found in IzzyOnDroid response");
 }
 
 type PlayReportingRelease = {
