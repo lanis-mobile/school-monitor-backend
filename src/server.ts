@@ -19,7 +19,7 @@ const app = new Elysia()
       documentation: {
         info: {
           title: "Lanis School Monitor Backend",
-          version: "2.0.0",
+          version: "2.0.1",
           description:
             "Login telemetry, store version checks, and GitHub release notes API for Lanis-Mobile.",
         },

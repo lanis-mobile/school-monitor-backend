@@ -40,7 +40,6 @@ const AvailableVersionsSchema = t.Object({
 });
 
 const LoginVersionSummarySchema = t.Object({
-  updateAvailable: t.Nullable(t.Boolean()),
   latestIOSVersion: t.String(),
   izzyOnDroidVersion: IzzyVersionSchema,
   playStoreVersion: t.String(),
@@ -67,12 +66,11 @@ export const api = new Elysia({ prefix: "/api" })
     async ({ query, headers, set }) => {
       const schoolID = query.schoolid;
       const versionCode = query.versioncode;
-      const versionName = query.versionname;
       const platform = query.platform || "unknown";
 
       if (headers["user-agent"] !== "Lanis-Mobile" || !schoolID || !versionCode) {
         set.status = 200;
-        return getLoginVersionSummary(platform, versionCode, versionName);
+        return getLoginVersionSummary();
       }
 
       const school = await getSchool(schoolID);
@@ -92,13 +90,12 @@ export const api = new Elysia({ prefix: "/api" })
       influxWrite.writePoint(dataPoint);
 
       set.status = 201;
-      return getLoginVersionSummary(platform, versionCode, versionName);
+      return getLoginVersionSummary();
     },
     {
       query: t.Object({
         schoolid: t.Optional(t.String()),
         versioncode: t.Optional(t.String()),
-        versionname: t.Optional(t.String()),
         platform: t.Optional(t.String()),
       }),
       response: {
@@ -106,7 +103,7 @@ export const api = new Elysia({ prefix: "/api" })
         201: LoginVersionSummarySchema,
       },
       detail: {
-        summary: "Log a client login and check for store updates",
+        summary: "Log a client login and return available store versions",
         tags: ["Telemetry"],
       },
     },
